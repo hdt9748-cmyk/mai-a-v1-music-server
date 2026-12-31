@@ -3,6 +3,8 @@ import os
 import shutil
 import subprocess
 import time
+import urllib.parse
+import urllib.request
 import edge_tts
 from flask import Flask, Response, jsonify, render_template_string, request
 import yt_dlp
@@ -12,6 +14,10 @@ app = Flask(__name__)
 # Bộ nhớ đệm nhẹ 20 phút cho kết quả tìm kiếm gần đây để phát lại cực nhanh
 SEARCH_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SEC = 1200
+
+# Bộ nhớ đệm 60 câu TTS gần nhất (lời chào, câu lặp lại trả về trong 50ms)
+TTS_CACHE: dict[tuple[str, str], bytes] = {}
+TTS_CACHE_MAX = 60
 
 
 def get_ffmpeg_exe() -> str:
@@ -138,13 +144,64 @@ def health():
     return jsonify({"status": "OK", "ffmpeg": get_ffmpeg_exe(), "tts": ["nam", "nu"]})
 
 
-async def _gen_edge_tts_mp3(text: str, voice_id: str) -> bytes:
-    comm = edge_tts.Communicate(text, voice_id)
+async def _gen_edge_tts_once(text: str, voice_id: str) -> bytes:
+    comm = edge_tts.Communicate(text, voice_id, connect_timeout=4, receive_timeout=5)
     buf = bytearray()
     async for msg in comm.stream():
         if msg["type"] == "audio":
             buf.extend(msg["data"])
     return bytes(buf)
+
+
+def _gen_edge_tts_with_retry(text: str, voice_id: str, attempts: int = 3) -> bytes:
+    last_err = None
+    for i in range(attempts):
+        try:
+            mp3 = asyncio.run(asyncio.wait_for(_gen_edge_tts_once(text, voice_id), timeout=5.5))
+            if len(mp3) >= 200:
+                return mp3
+        except Exception as e:
+            last_err = e
+            print(f"⚠️ [TTS thử {i+1}/{attempts}] {e}", flush=True)
+    raise RuntimeError(f"edge-tts failed after {attempts} attempts: {last_err}")
+
+
+def _gen_google_fallback_mp3(text: str, male_pitch: bool) -> bytes:
+    url = (
+        "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=vi&q="
+        + urllib.parse.quote(text)
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        raw_mp3 = resp.read()
+    if not male_pitch or len(raw_mp3) < 200:
+        return raw_mp3
+    ffmpeg_bin = get_ffmpeg_exe()
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-af",
+            "asetrate=24000*0.84,aresample=24000,atempo=1.18",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-b:a",
+            "48k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ],
+        input=raw_mp3,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=8,
+    )
+    return proc.stdout if len(proc.stdout) >= 200 else raw_mp3
 
 
 @app.route("/tts")
@@ -153,20 +210,49 @@ def api_tts():
     if not text:
         return Response("Missing q", status=400)
     voice_opt = request.args.get("voice", "nam").strip().lower()
-    voice_id = "vi-VN-HoaiMyNeural" if voice_opt in ("nu", "female", "hoaimy") else "vi-VN-NamMinhNeural"
-    try:
-        mp3_bytes = asyncio.run(_gen_edge_tts_mp3(text, voice_id))
-        if len(mp3_bytes) < 200:
-            return Response("Empty TTS audio", status=502)
-        print(f"🗣️ [TTS {voice_id}] {len(mp3_bytes)} B -> '{text[:50]}'", flush=True)
+    is_male = voice_opt not in ("nu", "female", "hoaimy")
+    voice_id = "vi-VN-NamMinhNeural" if is_male else "vi-VN-HoaiMyNeural"
+
+    cache_key = (voice_id, text)
+    if cache_key in TTS_CACHE:
+        mp3_bytes = TTS_CACHE[cache_key]
         return Response(
             mp3_bytes,
             mimetype="audio/mpeg",
-            headers={"Content-Length": str(len(mp3_bytes)), "Cache-Control": "no-cache"},
+            headers={
+                "Content-Length": str(len(mp3_bytes)),
+                "Cache-Control": "no-cache",
+                "X-TTS-Engine": "edge-tts-cache",
+            },
         )
+
+    engine = "edge-tts"
+    try:
+        mp3_bytes = _gen_edge_tts_with_retry(text, voice_id, attempts=3)
+        if len(TTS_CACHE) >= TTS_CACHE_MAX:
+            TTS_CACHE.pop(next(iter(TTS_CACHE)))
+        TTS_CACHE[cache_key] = mp3_bytes
     except Exception as e:
-        print(f"⚠️ [TTS LỖI]: {e}", flush=True)
-        return Response(f"TTS error: {e}", status=502)
+        print(f"⚠️ [TTS Edge lỗi -> chuyển dự phòng]: {e}", flush=True)
+        try:
+            mp3_bytes = _gen_google_fallback_mp3(text, male_pitch=is_male)
+            engine = "fallback-male" if is_male else "fallback-female"
+        except Exception as e2:
+            print(f"⚠️ [TTS Dự phòng LỖI]: {e2}", flush=True)
+            return Response(f"TTS error: {e2}", status=502)
+
+    if len(mp3_bytes) < 200:
+        return Response("Empty TTS audio", status=502)
+    print(f"🗣️ [TTS {voice_id} via {engine}] {len(mp3_bytes)} B -> '{text[:50]}'", flush=True)
+    return Response(
+        mp3_bytes,
+        mimetype="audio/mpeg",
+        headers={
+            "Content-Length": str(len(mp3_bytes)),
+            "Cache-Control": "no-cache",
+            "X-TTS-Engine": engine,
+        },
+    )
 
 
 @app.route("/search")
