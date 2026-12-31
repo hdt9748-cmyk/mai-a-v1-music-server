@@ -145,25 +145,68 @@ def health():
 
 
 async def _gen_edge_tts_once(text: str, voice_id: str) -> bytes:
-    comm = edge_tts.Communicate(text, voice_id, connect_timeout=4, receive_timeout=5)
+    comm = edge_tts.Communicate(text, voice_id, connect_timeout=3, receive_timeout=4)
     buf = bytearray()
     async for msg in comm.stream():
         if msg["type"] == "audio":
             buf.extend(msg["data"])
+    if len(buf) < 200:
+        raise RuntimeError("Empty audio from edge-tts")
     return bytes(buf)
 
 
+async def _gen_edge_tts_hedged(text: str, voice_id: str, total_budget: float = 6.0) -> bytes:
+    """Chạy song song dạng hedged (mở luồng 2 sau 1.6s, luồng 3 sau 3.2s) để vượt lỗi treo 1006 cực nhanh."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + total_budget
+    tasks: set[asyncio.Task] = set()
+    last_err: Exception | None = None
+
+    async def _spawn_and_race():
+        nonlocal last_err
+        delays = [0.0, 1.6, 3.2]
+        start = loop.time()
+        next_idx = 0
+
+        while True:
+            now = loop.time()
+            while next_idx < len(delays) and (now - start) >= delays[next_idx]:
+                tasks.add(asyncio.create_task(_gen_edge_tts_once(text, voice_id)))
+                next_idx += 1
+
+            rem = deadline - loop.time()
+            if rem <= 0 or (not tasks and next_idx >= len(delays)):
+                break
+
+            wait_slice = rem
+            if next_idx < len(delays):
+                until_next = (start + delays[next_idx]) - loop.time()
+                if until_next > 0:
+                    wait_slice = min(wait_slice, until_next)
+
+            done, _ = await asyncio.wait(tasks, timeout=wait_slice, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                tasks.discard(t)
+                try:
+                    res = t.result()
+                    if len(res) >= 200:
+                        return res
+                except Exception as e:
+                    last_err = e
+                    print(f"⚠️ [TTS luồng lỗi] {e}", flush=True)
+        raise RuntimeError(f"edge-tts hedged failed within {total_budget}s: {last_err}")
+
+    try:
+        return await _spawn_and_race()
+    finally:
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def _gen_edge_tts_with_retry(text: str, voice_id: str, attempts: int = 3) -> bytes:
-    last_err = None
-    for i in range(attempts):
-        try:
-            mp3 = asyncio.run(asyncio.wait_for(_gen_edge_tts_once(text, voice_id), timeout=5.5))
-            if len(mp3) >= 200:
-                return mp3
-        except Exception as e:
-            last_err = e
-            print(f"⚠️ [TTS thử {i+1}/{attempts}] {e}", flush=True)
-    raise RuntimeError(f"edge-tts failed after {attempts} attempts: {last_err}")
+    return asyncio.run(_gen_edge_tts_hedged(text, voice_id, total_budget=6.0))
 
 
 def _gen_google_fallback_mp3(text: str, male_pitch: bool) -> bytes:
